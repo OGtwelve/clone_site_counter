@@ -1,0 +1,12 @@
+{
+    title: "English Title",
+    titleCn: "中文标题",
+    date: "yyyy-MM-dd",
+    content:
+      "English Content",
+    contentCn:
+      "中文内容",
+    images: [
+      "first_pic.jpg"
+    ]
+}

@@ -27,7 +27,7 @@ CURRENCY_SYMBOLS = {
 @dataclass
 class PricingConfig:
     currency: str = "CNY"
-    tax_rate: Decimal = Decimal("0.00")
+    tax_rate: Decimal = Decimal("0.06")
     round_to: int = 2
     # text
     text_per_unit: int = 1000
@@ -45,12 +45,12 @@ class PricingConfig:
     video_min_minutes: int = 1
     video_round_up_seconds: bool = True
     # global
-    rush_multiplier: Decimal = Decimal("0.00")
+    rush_multiplier: Decimal = Decimal("1.00")
     discount_rate: Decimal = Decimal("0.00")
 
     @staticmethod
     def from_dict(d: Dict) -> "PricingConfig":
-        def D(x, dv): 
+        def D(x, dv):
             try: return Decimal(str(x))
             except: return dv
         cfg = PricingConfig()
@@ -86,7 +86,7 @@ class FileRecord:
     name: str
     ext: str
     kind: str
-    uploadDate: str  # YYYY-MM-DD (Asia/Tokyo recommended)
+    uploadDate: str  # YYYY-MM-DD
     meta: Dict
 
 @dataclass
@@ -99,7 +99,7 @@ class LineItem:
     subtotal: float
     meta: Dict
 
-CJK_RANGE = re.compile(r"[\\u4e00-\\u9fff]")
+CJK_RANGE = re.compile(r"[\u4e00-\u9fff]")
 
 def classify_by_name(name: str) -> str:
     ext = os.path.splitext(name)[1].lower()
@@ -114,7 +114,7 @@ def classify_by_name(name: str) -> str:
     return "other"
 
 def count_text_units_from_bytes(raw: bytes, cjk_sensitive: bool, per_unit: int):
-    if not raw: 
+    if not raw:
         return 0, dict(chars=0, words=0, is_cjk=False)
     try:
         txt = raw.decode("utf-8", errors="ignore")
@@ -125,7 +125,7 @@ def count_text_units_from_bytes(raw: bytes, cjk_sensitive: bool, per_unit: int):
         chars = sum(1 for ch in txt if CJK_RANGE.match(ch))
         units = math.ceil(chars / per_unit) if per_unit > 0 else 0
         return units, dict(chars=chars, words=0, is_cjk=True)
-    words = re.findall(r"\\b\\w+\\b", txt, flags=re.UNICODE)
+    words = re.findall(r"\b\w+\b", txt, flags=re.UNICODE)
     units = math.ceil(len(words) / per_unit) if per_unit > 0 else 0
     return units, dict(chars=0, words=len(words), is_cjk=False)
 
@@ -139,7 +139,7 @@ def image_megapixels_from_bytes(raw: bytes) -> Optional[float]:
         return None
 
 def video_seconds_from_bytes(raw: bytes, suffix: str) -> Optional[float]:
-    if VideoFileClip is None: 
+    if VideoFileClip is None:
         return None
     import tempfile
     try:
@@ -152,7 +152,7 @@ def video_seconds_from_bytes(raw: bytes, suffix: str) -> Optional[float]:
         return None
 
 def pick_image_multiplier(megapixels: Optional[float], tiers, default_mul: float) -> float:
-    if megapixels is None: 
+    if megapixels is None:
         return default_mul
     for max_mp, mul in tiers:
         if max_mp is None: return mul
@@ -193,43 +193,32 @@ def summarize(line_items: List[LineItem], cfg: PricingConfig) -> Dict:
     total = discounted + tax
     return dict(subtotal=subtotal, after_rush=after_rush, discount=discount, discounted=discounted, tax=tax, total=total)
 
+# ---- 修复版：用 string.Template 生成 HTML，避免 f-string 与 CSS 花括号冲突 ----
 from string import Template
-
 def invoice_html(line_items: List[LineItem], cfg: PricingConfig, meta: Dict) -> str:
-    """
-    生成可下载的 HTML 报价单（使用 string.Template 避免 f-string 与 CSS 花括号冲突）
-    """
     sym = CURRENCY_SYMBOLS.get(cfg.currency.upper(), "")
-
     def m(n: float) -> str:
         val = round(float(n) + 1e-12, cfg.round_to)
         return f"{sym}{val:.{cfg.round_to}f}" if sym else f"{val:.{cfg.round_to}f} {cfg.currency}"
 
     s = summarize(line_items, cfg)
 
-    # 单行模板（无需任何反斜杠转义）
-    row_tpl = Template("""
-<tr>
-  <td>$kind</td>
-  <td>$name</td>
-  <td style="text-align:right">$qty</td>
-  <td>$unit</td>
-  <td style="text-align:right">$unit_price</td>
-  <td style="text-align:right">$subtotal</td>
-</tr>
-""")
-
-    rows = "".join(
-        row_tpl.substitute(
-            kind=it.kind,
-            name=it.name,
-            qty=it.qty,
-            unit=it.unit,
-            unit_price=m(it.unit_price),
-            subtotal=m(it.subtotal),
-        )
-        for it in line_items
+    row_tpl = Template(
+        "<tr>\n"
+        "  <td>$kind</td>"
+        "  <td>$name</td>"
+        "  <td style=\"text-align:right\">$qty</td>"
+        "  <td>$unit</td>"
+        "  <td style=\"text-align:right\">$unit_price</td>"
+        "  <td style=\"text-align:right\">$subtotal</td>"
+        "</tr>\n"
     )
+    rows = "".join([
+        row_tpl.substitute(
+            kind=it.kind, name=it.name, qty=it.qty, unit=it.unit,
+            unit_price=m(it.unit_price), subtotal=m(it.subtotal)
+        ) for it in line_items
+    ])
 
     html_tpl = Template("""<!doctype html>
 <html lang="zh-CN">
@@ -256,32 +245,23 @@ tfoot td { font-weight: bold; }
   <div><strong>客户：</strong>$customer &nbsp; <span class="badge">$project</span></div>
   <div><strong>单号：</strong>$invoice_id &nbsp; <strong>日期：</strong>$date</div>
 </div>
-
 <table>
-  <thead>
-    <tr><th>类别</th><th>文件名</th><th class="right">数量</th><th>单位</th><th class="right">单价</th><th class="right">小计</th></tr>
-  </thead>
+  <thead><tr><th>类别</th><th>文件名</th><th class="right">数量</th><th>单位</th><th class="right">单价</th><th class="right">小计</th></tr></thead>
   <tbody>
   $rows
   </tbody>
 </table>
-
 <div class="section">
-  <table>
-    <tbody>
-      <tr><td>小计</td><td class="right">$subtotal</td></tr>
-      <tr><td>加急系数</td><td class="right">× $rush_multiplier</td></tr>
-      <tr><td>加急后金额</td><td class="right">$after_rush</td></tr>
-      <tr><td>折扣</td><td class="right">- $discount （$discount_rate%）</td></tr>
-      <tr><td>税额</td><td class="right">$tax （税率 $tax_rate%）</td></tr>
-      <tr><td>合计</td><td class="right">$total</td></tr>
-    </tbody>
-  </table>
+  <table><tbody>
+    <tr><td>小计</td><td class="right">$subtotal</td></tr>
+    <tr><td>加急系数</td><td class="right">× $rush_multiplier</td></tr>
+    <tr><td>加急后金额</td><td class="right">$after_rush</td></tr>
+    <tr><td>折扣</td><td class="right">- $discount （$discount_rate%）</td></tr>
+    <tr><td>税额</td><td class="right">$tax （税率 $tax_rate%）</td></tr>
+    <tr><td>合计</td><td class="right">$total</td></tr>
+  </tbody></table>
 </div>
-
-<div class="section">
-  <small>说明：文字按 $text_per_unit $text_unit_name 计费；图片按分辨率（百万像素）套用系数；视频按分钟计费，含基础处理费。</small>
-</div>
+<div class="section"><small>说明：文字按 $text_per_unit $text_unit_name 计费；图片按分辨率（百万像素）套用系数；视频按分钟计费，含基础处理费。</small></div>
 </body>
 </html>""")
 
