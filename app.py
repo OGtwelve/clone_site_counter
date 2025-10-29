@@ -21,6 +21,22 @@ ARCHIVE_ROOT.mkdir(exist_ok=True, parents=True)
 
 CHINA = ZoneInfo("Asia/Shanghai")
 
+# 环境变量默认值（可在系统/容器里配置）
+# https://v0-golden-sunshine-clone.vercel.app/
+DEFAULT_BASE_URL   = os.getenv("BASE_SERVER_URL",  "https://v0-golden-sunshine-clone.vercel.app")
+DEFAULT_UPLOAD_API = os.getenv("UPLOAD_API_PATH",   "/api/upload")
+DEFAULT_CLEAR_API  = os.getenv("CLEAR_API_PATH",    "/api/blob/clear")
+
+# 源站预设（可自行扩展更多条目）
+SOURCES = {
+    "Golden Sun Shine": {
+        "base_url": DEFAULT_BASE_URL,
+        "upload_path": DEFAULT_UPLOAD_API,
+        "clear_path": DEFAULT_CLEAR_API,
+    },
+    "自定义": None,  # 选择这个才显示可编辑输入框
+}
+
 def current_today_str():
     now = datetime.now(CHINA)
     return now.strftime("%Y-%m-%d")
@@ -29,7 +45,7 @@ def fmt_money(n: float, currency: str, round_to: int):
     sym = {"CNY":"¥","USD":"$","JPY":"¥","EUR":"€","GBP":"£"}.get(currency, "")
     return f"{sym}{n:.{round_to}f}" if sym else f"{n:.{round_to}f} {currency}"
 
-# -------------------- 推送到前端（multipart） --------------------
+# -------------------- 推送/清空 请求封装 --------------------
 def _guess_mime(name: str) -> str:
     mt = mimetypes.guess_type(name)[0]
     if mt:
@@ -50,7 +66,7 @@ from urllib.parse import urljoin
 def push_to_source(base_url: str, upload_path: str, files_list, meta: dict, summary: dict, date_str: str, timeout=30):
     base = (base_url or "").rstrip("/") + "/"
     path = (upload_path or "").lstrip("/")
-    url = urljoin(base, path)  # 统一得到 http://host/api/upload
+    url = urljoin(base, path)
 
     files_form = []
     for f in files_list:
@@ -64,9 +80,19 @@ def push_to_source(base_url: str, upload_path: str, files_list, meta: dict, summ
     }
 
     resp = requests.post(url, data=data, files=files_form, timeout=timeout)
-    # 把最终 URL 放到响应对象上，便于展示
-    resp.request_url = url  # type: ignore
+    resp.request_url = url  # 便于显示
     return resp
+
+def clear_all_news(base_url: str, clear_path: str, dry_run: bool = False, timeout=120):
+    """
+    调用 Next 的 /api/blob/clear 接口，删除 news/ 前缀 Blob 数据。
+    注意：按你的要求，这里不带任何权限头；前端自行做验证保护。
+    """
+    base = (base_url or "").rstrip("/") + "/"
+    path = (clear_path or "").lstrip("/")
+    url = urljoin(base, path)
+    payload = {"prefix": "news/", "dryRun": bool(dry_run)}
+    return requests.post(url, json=payload, timeout=timeout)
 
 # -------------------- UI --------------------
 st.set_page_config(page_title="Billing Counter", layout="wide")
@@ -76,12 +102,31 @@ if "quote" not in st.session_state:
     st.session_state.quote = None
 
 with st.sidebar:
-    st.header("全局配置")
-    # 源站与推送（你可以只保留一个“Golden Sun Shine”，也可扩展更多）
-    source_label = st.selectbox("源站", ["Golden Sun Shine"], index=0)
-    source_url = st.text_input("源站地址（Base URL）", "http://localhost:3000")
-    upload_path = st.text_input("上传路径（API 路径）", "/api/upload")
+    st.header("全局配置 / 源站")
+
+    # 1) 选择源站
+    source_label = st.selectbox("源站", list(SOURCES.keys()), index=0, key="src_label")
+
+    # 2) 根据选择应用配置
+    if source_label != "自定义":
+        sel = SOURCES[source_label] or {}
+        base_url      = sel.get("base_url", DEFAULT_BASE_URL)
+        upload_path   = sel.get("upload_path", DEFAULT_UPLOAD_API)
+        clear_api_path= sel.get("clear_path", DEFAULT_CLEAR_API)
+
+        # 只显示为信息，避免误改；真正使用的是上面的变量
+        st.caption("使用预设：")
+        st.write(f"• Base URL：`{base_url}`")
+        st.write(f"• 上传 API：`{upload_path}`")
+        st.write(f"• 清空 API：`{clear_api_path}`")
+    else:
+        # 自定义时，才显示可编辑输入框
+        base_url = st.text_input("源站地址（Base URL）", DEFAULT_BASE_URL, key="custom_base_url")
+        upload_path = st.text_input("上传路径（API 路径）", DEFAULT_UPLOAD_API, key="custom_upload_path")
+        clear_api_path = st.text_input("清空 API 路径", DEFAULT_CLEAR_API, key="custom_clear_path")
+
     auto_push = st.checkbox("计算后自动推送到源站", True)
+    dry_run_clear = st.checkbox("清空新闻仅预演（不删除）", False)
 
     st.markdown("---")
     currency = st.selectbox("币种", ["CNY","USD","JPY","EUR","GBP"], index=0)
@@ -126,19 +171,37 @@ with st.sidebar:
         "surcharges": {"rush_multiplier": rush_multiplier, "discount_rate": discount_rate},
     })
 
+# ===== 右上角：清空所有新闻（Blob）按钮 =====
+left_spacer, right_actions = st.columns([8, 2], vertical_alignment="center")
+with right_actions:
+    if st.button("🧨 清空所有新闻（Blob）", use_container_width=True):
+        with st.spinner("正在清空 Blob（news/ 前缀）..."):
+            try:
+                resp = clear_all_news(base_url, clear_api_path, dry_run=dry_run_clear)
+                if 200 <= resp.status_code < 300:
+                    try:
+                        data = resp.json()
+                    except Exception:
+                        data = {"raw": resp.text}
+                    st.success("已执行清空操作" + ("（预演）" if dry_run_clear else ""))
+                    st.json(data)
+                else:
+                    st.error(f"清空失败：HTTP {resp.status_code}")
+                    st.code(resp.text)
+            except Exception as e:
+                st.error(f"清空异常：{e}")
+
 tab_upload, tab_archive = st.tabs(["📤 上传与报价", "🗂️ 归档浏览"])
 
 with tab_upload:
     st.subheader("上传素材（用于生成报价并推送）")
     upload_date = st.date_input("归档日期（Asia/Shanghai）", value=date.fromisoformat(current_today_str()))
-    # 允许的后缀（前端限制选择；真正推送仍按原始字节发送）
     allow_exts = ["txt","md","csv","tsv","jpg","jpeg","png","webp","bmp","tiff","mp4","mov","mkv","avi","m4v"]
     files = st.file_uploader("选择文件（可多选）", accept_multiple_files=True, type=allow_exts, key="uploader")
 
     customer = st.text_input("客户名称", "客户")
     project  = st.text_input("项目/用途", "图片/文字/视频修改")
 
-    # 计算报价
     if st.button("计算报价", type="primary", key="compute_btn"):
         if not files:
             st.warning("请先选择文件")
@@ -167,7 +230,6 @@ with tab_upload:
                     )
                 )
 
-            # 明细与汇总
             items = [make_line_item(fr, cfg) for fr in file_recs]
             df = pd.DataFrame([{
                 "类别": it.kind,
@@ -185,14 +247,13 @@ with tab_upload:
             col2.metric("税额", fmt_money(s["tax"], cfg.currency, cfg.round_to))
             col3.metric("合计", fmt_money(s["total"], cfg.currency, cfg.round_to))
 
-            # 发票与下载
             invoice_id = f"INV-{datetime.now(CHINA).strftime('%Y%m%d-%H%M%S')}"
             meta_info = {
                 "invoice_id": invoice_id,
                 "customer": customer,
                 "project": project,
                 "date": datetime.now(CHINA).strftime("%Y-%m-%d"),
-                "source": {"label": source_label, "base_url": source_url, "upload_path": upload_path},
+                "source": {"label": source_label, "base_url": base_url, "upload_path": upload_path},
             }
             html_text = invoice_html(items, cfg, meta_info)
 
@@ -213,7 +274,6 @@ with tab_upload:
             }
             json_text = json.dumps(payload, ensure_ascii=False, indent=2)
 
-            # 缓存
             st.session_state.quote = {
                 "date": str(upload_date),
                 "invoice_id": invoice_id,
@@ -223,24 +283,22 @@ with tab_upload:
                 "files": [{"name": f.name, "data": f.getvalue()} for f in files],
                 "meta": meta_info,
                 "summary": s,
-                "push": {"base_url": source_url, "upload_path": upload_path},
+                "push": {"base_url": base_url, "upload_path": upload_path},
             }
 
-            # 下载
             st.download_button("导出 HTML 报价单", data=html_text, file_name=f"{invoice_id}.html", mime="text/html")
             st.download_button("导出 JSON 明细", data=json_text, file_name=f"{invoice_id}.json", mime="application/json")
             st.download_button("导出 CSV 明细", data=csv_buf.getvalue(), file_name=f"{invoice_id}.csv", mime="text/csv")
 
-            # 自动推送到源站
             if auto_push:
                 try:
                     resp = push_to_source(
-                        source_url, upload_path,
+                        base_url, upload_path,
                         st.session_state.quote["files"],
                         meta_info, s, date_str=str(upload_date)
                     )
                     if 200 <= resp.status_code < 300:
-                        st.success(f"已推送到源站：{source_url}{upload_path}")
+                        st.success(f"已推送到源站：{base_url}{upload_path}")
                         st.caption((resp.text or "")[:500] + ("..." if len(resp.text or "") > 500 else ""))
                     else:
                         st.error(f"推送失败：HTTP {resp.status_code}")
@@ -248,7 +306,6 @@ with tab_upload:
                 except Exception as e:
                     st.error(f"推送异常：{e}")
 
-    # 手动推送
     can_push = bool(st.session_state.quote)
     if st.button("立即推送到源站", disabled=not can_push, key="push_btn"):
         q = st.session_state.quote
@@ -269,7 +326,6 @@ with tab_upload:
             except Exception as e:
                 st.error(f"推送异常：{e}")
 
-    # 保存到归档（含源文件与账单）
     can_save = bool(st.session_state.quote)
     if st.button("保存到归档（含源文件与账单）", disabled=not can_save, key="save_btn"):
         q = st.session_state.quote
@@ -279,11 +335,9 @@ with tab_upload:
             day_dir = ARCHIVE_ROOT / q["date"]
             inv_dir = day_dir / q["invoice_id"]
             (inv_dir / "files").mkdir(parents=True, exist_ok=True)
-            # 写账单
             (inv_dir / "invoice.html").write_text(q["html_text"], encoding="utf-8")
             (inv_dir / "invoice.json").write_text(q["json_text"], encoding="utf-8")
             (inv_dir / "invoice.csv").write_text(q["csv_text"], encoding="utf-8")
-            # 写文件
             for f in q["files"]:
                 (inv_dir / "files" / f["name"]).write_bytes(f["data"])
             st.success(f"已保存到：{inv_dir}")
